@@ -39,6 +39,8 @@ Then open the link Streamlit shows in your browser.
 
 The first upload can take 1 to 2 minutes, because Docling loads its table-reading models the first time. After that it is faster. If Docling cannot read a table, the app falls back to plain PDF text, so the dashboard still works.
 
+For EBITDA, the app first looks for a consolidated EBITDA value stated in the report. If the report does not state one (or states only a standalone company figure), the app calculates consolidated EBITDA from the Profit and Loss table and says so under the dashboard.
+
 ## Setup: Gemini API key
 
 This app uses Google Gemini AI. You need a free Gemini API key.

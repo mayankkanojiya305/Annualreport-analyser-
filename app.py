@@ -65,12 +65,9 @@ def get_dashboard_excerpts(text):
                 break
 
     # 3) EBITDA aksar P&L me nahi, Directors Report / performance review me hota hai
-    for match in re.finditer(r"ebitda is", lower):
-        add_excerpt(max(0, match.start() - 1500), 3500)
-        break
-    if not any("ebitda" in e.lower() for e in excerpts):
-        idx = lower.find("ebitda")
-        add_excerpt(max(0, idx - 1000), 3500)
+    ebitda_part = get_ebitda_excerpts(text)
+    if ebitda_part:
+        excerpts.append(ebitda_part)
 
     if excerpts:
         return "\n\n--- EXCERPT ---\n\n".join(excerpts)
@@ -78,14 +75,37 @@ def get_dashboard_excerpts(text):
     # Fallback: koi P&L na mile to purana tareeka
     return text[:100000]
 
-def get_ebitda_excerpt(text):
+def get_ebitda_excerpts(text, max_excerpts=3):
+    # Sirf pehla "ebitda" mention kaafi nahi hota: aksar wahan sirf growth %
+    # hota hai, asli number report me kahin aur hota hai. Isliye har mention
+    # ko score karo: jiske paas absolute number aur unit (crore/million) ho,
+    # wahi excerpt sabse upar rakho. Top 3 alag-alag excerpts bhejo.
     lower = text.lower()
-    for match in re.finditer(r"ebitda is", lower):
-        return text[max(0, match.start() - 1500):match.start() + 2000]
-    idx = lower.find("ebitda")
-    if idx != -1:
-        return text[max(0, idx - 1000):idx + 2500]
-    return ""
+    candidates = []
+    for match in re.finditer(r"ebitda", lower):
+        start = max(0, match.start() - 800)
+        end = match.start() + 1200
+        near = lower[max(0, match.start() - 250):match.start() + 350]
+        score = 0
+        if re.search(r"\d{1,3}(,\d{2,3})+(\.\d+)?|\d+\.\d+", near):
+            score += 2
+        if any(u in near for u in ["crore", "million", "lakh", " mn", " cr"]):
+            score += 2
+        if any(p in near for p in ["ebitda is", "ebitda of", "ebitda stood", "ebitda was"]):
+            score += 1
+        candidates.append((score, start, end))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda x: -x[0])
+    chosen = []
+    for score, start, end in candidates:
+        if any(not (end < s or start > e) for s, e in chosen):
+            continue
+        chosen.append((start, end))
+        if len(chosen) >= max_excerpts:
+            break
+    chosen.sort()
+    return "\n\n--- EBITDA EXCERPT ---\n\n".join(text[s:e] for s, e in chosen)
 
 def find_pl_page(pdf_reader):
     # Audited P&L kis PDF page par hai? Docling ko sirf wahi pages denge,
@@ -140,10 +160,10 @@ def get_dashboard_text(text, pdf_bytes, pl_page):
     # to purana PyPDF2 excerpt tareeka chalega, app rukega nahi.
     md = docling_pl_markdown(pdf_bytes, pl_page)
     if md and "revenue from operations" in md.lower() and "profit for the year" in md.lower():
-        ebitda_part = get_ebitda_excerpt(text)
-        st.session_state.dashboard_source = "Docling table (P&L pages) + EBITDA excerpt"
+        ebitda_part = get_ebitda_excerpts(text)
+        st.session_state.dashboard_source = "Docling table (P&L pages) + EBITDA excerpts"
         if ebitda_part:
-            return md + "\n\n--- EBITDA EXCERPT ---\n\n" + ebitda_part
+            return md + "\n\n--- EBITDA EXCERPTS ---\n\n" + ebitda_part
         return md
     st.session_state.dashboard_source = "PyPDF2 text excerpt (Docling fallback)"
     return get_dashboard_excerpts(text)
@@ -178,17 +198,25 @@ if uploaded_file is not None:
                 Prefer the Consolidated Statement of Profit and Loss over proforma highlights.
                 The Profit and Loss may be given as a markdown table with separate year columns. Use the latest financial year column only.
                 Total Revenue means Revenue from operations. Total Expenses means Total expenses in that statement.
-                EBITDA means the audited consolidated EBITDA stated in the report. Do not use EBITDA (Pre-IndAS 116) as EBITDA.
+                EBITDA: decide the EBITDA_basis first. A stated EBITDA counts as consolidated-basis only if the text around it says consolidated, or the revenue figure near it matches the consolidated Revenue from operations in the P&L table. Do not use EBITDA (Pre-IndAS 116) as EBITDA, and do not use a percentage.
+                If a consolidated-basis EBITDA value is stated, set EBITDA_basis to "stated-consolidated" and use that value.
+                If no consolidated-basis EBITDA is stated, or the only stated EBITDA is standalone/company-only (the revenue near it differs from the consolidated Revenue from operations), set EBITDA_basis to "calculated" and calculate consolidated EBITDA from the P&L table: Profit before exceptional items and tax + Finance costs + Depreciation and amortisation expense - Other income. If the statement has no "before exceptional items" line, use Profit before tax and add back exceptional losses or subtract exceptional gains shown in the statement.
+                Do not return 0 for EBITDA if the P&L table contains the components needed for this calculation.
                 Net Profit/Loss means Profit for the year.
                 Return numbers only, without commas or currency symbols, in the same unit as the statement.
                 If a figure is not in the text, use 0. Do not invent numbers.
-                Format: {{"Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0}}
+                Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0}}
                 Text: {dashboard_text}
                 """
                 response = model.generate_content(prompt)
                 match = re.search(r'\{.*\}', response.text, re.DOTALL)
                 if match:
                     st.session_state.dashboard_data = json.loads(match.group(0))
+                    basis = str(st.session_state.dashboard_data.get("EBITDA_basis", "")).lower()
+                    if basis == "calculated":
+                        st.session_state.dashboard_source += " | EBITDA P&L se calculate kiya gaya"
+                    elif basis == "stated-consolidated":
+                        st.session_state.dashboard_source += " | EBITDA report me stated (consolidated)"
             except Exception as e:
                 st.error(f"Error reading file: {e}")
 
