@@ -29,7 +29,49 @@ def get_best_model():
     for m in genai.list_models():
         if 'generateContent' in m.supported_generation_methods and 'flash' in m.name:
             return m.name
-    return "gemini-pro"
+    return "gemini-2.5-flash"
+
+def get_dashboard_excerpts(text):
+    # Dashboard ke numbers aksar report ke beech me hote hain (audited Profit and Loss),
+    # pehle 100k characters me nahi. Isliye pehle asli P&L wala hissa dhoondho.
+    lower = text.lower()
+    excerpts = []
+
+    def add_excerpt(start, length=6000):
+        if start == -1:
+            return
+        snippet = text[start:start + length]
+        if snippet and snippet not in excerpts:
+            excerpts.append(snippet)
+
+    # 1) Audited Consolidated P&L ko sabse pehle rakho
+    for match in re.finditer(r"consolidated statement of profit and loss", lower):
+        window = lower[match.start():match.start() + 6000]
+        if "revenue from operations" in window and "profit for the year" in window:
+            add_excerpt(match.start(), 6000)
+            break
+
+    # 2) Agar consolidated na mile to standalone P&L lo
+    if not excerpts:
+        for match in re.finditer(r"standalone statement of profit and loss", lower):
+            window = lower[match.start():match.start() + 6000]
+            if "revenue from operations" in window:
+                add_excerpt(match.start(), 6000)
+                break
+
+    # 3) EBITDA aksar P&L me nahi, Directors Report / performance review me hota hai
+    for match in re.finditer(r"ebitda is", lower):
+        add_excerpt(max(0, match.start() - 1500), 3500)
+        break
+    if not any("ebitda" in e.lower() for e in excerpts):
+        idx = lower.find("ebitda")
+        add_excerpt(max(0, idx - 1000), 3500)
+
+    if excerpts:
+        return "\n\n--- EXCERPT ---\n\n".join(excerpts)
+
+    # Fallback: koi P&L na mile to purana tareeka
+    return text[:100000]
 
 uploaded_file = st.file_uploader("Upload Annual Report (PDF)", type=['pdf'])
 
@@ -44,16 +86,26 @@ if uploaded_file is not None:
                 # Text nikalna
                 pdf_reader = PyPDF2.PdfReader(uploaded_file)
                 text = ""
-                for page in range(len(pdf_reader.pages)): 
-                    text += pdf_reader.pages[page].extract_text() + "\n"
+                for page in range(len(pdf_reader.pages)):
+                    text += (pdf_reader.pages[page].extract_text() or "") + "\n"
                 st.session_state.pdf_text = text
-                
-                # Upar ke dashboard ke liye basic summary nikalna
+
+                # Upar ke dashboard ke liye basic summary nikalna.
+                # Pehle 100k characters ki jagah audited P&L wala hissa bhejo,
+                # taaki proforma highlights ki jagah asli audited numbers aayein.
                 model = genai.GenerativeModel(get_best_model())
+                dashboard_text = get_dashboard_excerpts(text)
                 prompt = f"""
-                Extract basic financial metrics from this report. Return ONLY a valid JSON.
+                Extract basic financial metrics from this annual report. Return ONLY a valid JSON.
+                Use the AUDITED CONSOLIDATED figures for the latest financial year if they are present.
+                Prefer the Consolidated Statement of Profit and Loss over proforma highlights.
+                Total Revenue means Revenue from operations. Total Expenses means Total expenses in that statement.
+                EBITDA means the audited consolidated EBITDA stated in the report. Do not use EBITDA (Pre-IndAS 116) as EBITDA.
+                Net Profit/Loss means Profit for the year.
+                Return numbers only, without commas or currency symbols, in the same unit as the statement.
+                If a figure is not in the text, use 0. Do not invent numbers.
                 Format: {{"Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0}}
-                Text: {text[:100000]} 
+                Text: {dashboard_text}
                 """
                 response = model.generate_content(prompt)
                 match = re.search(r'\{.*\}', response.text, re.DOTALL)
@@ -90,7 +142,7 @@ if uploaded_file is not None:
             with st.spinner("Report ke saare pages mein dhoondh raha hu..."):
                 try:
                     # Yahan hum explicitly 'flash' model use kar rahe hain taaki 384 pages aaram se process ho sakein
-                    chat_model = genai.GenerativeModel('gemini-1.5-flash')
+                    chat_model = genai.GenerativeModel('gemini-2.5-flash')
                     
                     full_prompt = f"""
                     You are a highly skilled financial analyst. Use the provided annual report text to answer the user's question accurately. 
