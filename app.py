@@ -28,6 +28,8 @@ if "current_file" not in st.session_state:
     st.session_state.current_file = ""
 if "dashboard_source" not in st.session_state:
     st.session_state.dashboard_source = ""
+if "dashboard_unit" not in st.session_state:
+    st.session_state.dashboard_unit = ""
 
 def get_best_model():
     # Large PDFs ke liye 'flash' model sabse best aur fast hota hai
@@ -106,6 +108,55 @@ def get_ebitda_excerpts(text, max_excerpts=3):
             break
     chosen.sort()
     return "\n\n--- EBITDA EXCERPT ---\n\n".join(text[s:e] for s, e in chosen)
+
+def normalize_unit(unit_text):
+    u = str(unit_text or "").lower()
+    if "million" in u or u.strip() in ("mn", "rs mn", "inr mn"):
+        return "million"
+    if "lakh" in u or "lac" in u:
+        return "lakh"
+    if "thousand" in u:
+        return "thousand"
+    if "billion" in u:
+        return "billion"
+    if "crore" in u or u.strip() in ("cr", "crs"):
+        return "crore"
+    return ""
+
+def detect_statement_unit(dashboard_text, data):
+    # Dashboard hamesha Rs crore me dikhega. Pehle Gemini ka bataya Unit lo,
+    # warna P&L header ke shuru wale hisse se unit dhoondho.
+    unit = normalize_unit(data.get("Unit", ""))
+    if unit:
+        return unit
+    head = dashboard_text.lower()[:4000]
+    patterns = {
+        "million": r"million",
+        "crore": r"crores?",
+        "lakh": r"lakhs?",
+        "thousand": r"thousands?",
+        "billion": r"billions?",
+    }
+    best_unit, best_pos = "", None
+    for name, pattern in patterns.items():
+        m = re.search(pattern, head)
+        if m and (best_pos is None or m.start() < best_pos):
+            best_unit, best_pos = name, m.start()
+    return best_unit
+
+def to_crore(value, unit):
+    # Rs million / 10 = Rs crore (17,485 million = 1,748.5 crore)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    factors = {"million": 0.1, "lakh": 0.01, "thousand": 0.0001, "billion": 100.0, "crore": 1.0}
+    return v * factors.get(unit, 1.0)
+
+def format_money(value, unit):
+    if unit in ("million", "lakh", "thousand", "billion", "crore"):
+        return f"₹{to_crore(value, unit):,.2f} cr"
+    return f"{value}"
 
 def find_pl_page(pdf_reader):
     # Audited P&L kis PDF page par hai? Docling ko sirf wahi pages denge,
@@ -203,9 +254,10 @@ if uploaded_file is not None:
                 If no consolidated-basis EBITDA is stated, or the only stated EBITDA is standalone/company-only (the revenue near it differs from the consolidated Revenue from operations), set EBITDA_basis to "calculated" and calculate consolidated EBITDA from the P&L table: Profit before exceptional items and tax + Finance costs + Depreciation and amortisation expense - Other income. If the statement has no "before exceptional items" line, use Profit before tax and add back exceptional losses or subtract exceptional gains shown in the statement.
                 Do not return 0 for EBITDA if the P&L table contains the components needed for this calculation.
                 Net Profit/Loss means Profit for the year.
-                Return numbers only, without commas or currency symbols, in the same unit as the statement.
+                Unit means the money unit stated in the Profit and Loss statement header, for example million, crore or lakh.
+                Return the four money numbers only, without commas or currency symbols, in that same statement unit. The app converts them to crore for display.
                 If a figure is not in the text, use 0. Do not invent numbers.
-                Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0}}
+                Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0}}
                 Text: {dashboard_text}
                 """
                 response = model.generate_content(prompt)
@@ -217,6 +269,15 @@ if uploaded_file is not None:
                         st.session_state.dashboard_source += " | EBITDA P&L se calculate kiya gaya"
                     elif basis == "stated-consolidated":
                         st.session_state.dashboard_source += " | EBITDA report me stated (consolidated)"
+                    st.session_state.dashboard_unit = detect_statement_unit(dashboard_text, st.session_state.dashboard_data)
+                    unit_notes = {
+                        "million": " | PDF unit ₹ million tha, ₹ crore me convert karke dikhaya hai (÷10)",
+                        "lakh": " | PDF unit ₹ lakh tha, ₹ crore me convert karke dikhaya hai (÷100)",
+                        "thousand": " | PDF unit ₹ thousand tha, ₹ crore me convert karke dikhaya hai",
+                        "billion": " | PDF unit ₹ billion tha, ₹ crore me convert karke dikhaya hai",
+                        "crore": " | PDF unit ₹ crore hai",
+                    }
+                    st.session_state.dashboard_source += unit_notes.get(st.session_state.dashboard_unit, " | PDF unit clear nahi, numbers statement unit me hain")
             except Exception as e:
                 st.error(f"Error reading file: {e}")
 
@@ -225,10 +286,11 @@ if uploaded_file is not None:
         st.write("### 📊 Quick Overview")
         d = st.session_state.dashboard_data
         col1, col2, col3, col4 = st.columns(4)
-        col1.metric("Total Revenue", f"{d.get('Total Revenue', 0)}")
-        col2.metric("Total Expenses", f"{d.get('Total Expenses', 0)}")
-        col3.metric("EBITDA", f"{d.get('EBITDA', 0)}")
-        col4.metric("Net Profit/Loss", f"{d.get('Net Profit/Loss', 0)}")
+        unit = st.session_state.dashboard_unit
+        col1.metric("Total Revenue", format_money(d.get('Total Revenue', 0), unit))
+        col2.metric("Total Expenses", format_money(d.get('Total Expenses', 0), unit))
+        col3.metric("EBITDA", format_money(d.get('EBITDA', 0), unit))
+        col4.metric("Net Profit/Loss", format_money(d.get('Net Profit/Loss', 0), unit))
         if st.session_state.dashboard_source:
             st.caption(f"Numbers kahan se aaye: {st.session_state.dashboard_source}")
         st.divider()
@@ -257,6 +319,8 @@ if uploaded_file is not None:
                     
                     STRICT LANGUAGE RULE: You MUST ALWAYS reply in Hinglish (a mix of Hindi and English, written entirely in the English alphabet/Roman script). 
                     DO NOT use pure Hindi script (Devanagari) under any circumstances. Keep the tone helpful and professional.
+                    
+                    MONEY UNIT RULE: Always present money values in ₹ crore. If the report statement unit is ₹ million, divide by 10 (example: ₹17,485 million = ₹1,748.5 crore). If it is ₹ lakh, divide by 100. If it is ₹ crore, keep it as is. Mention the original statement value in brackets only if it helps verification.
                     
                     If the exact numbers or information are not in the text, clearly state that you cannot find them in the report. Do not hallucinate or make up numbers.
                     

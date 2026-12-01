@@ -12,6 +12,8 @@ A simple web app that reads a company annual report and explains its money numbe
    - Total Expenses
    - EBITDA
    - Net Profit / Loss
+
+   Dashboard values are always shown in ₹ crore. If the report uses ₹ million, the app divides by 10 (for example, ₹17,485 million becomes ₹1,748.5 crore). ₹ lakh values are divided by 100.
 5. You can chat with the report and ask questions about it.
    The app answers in Hinglish (Hindi mixed with English, written in Roman script).
    If a number is not in the report, it says so instead of making up a number.
