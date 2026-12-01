@@ -6,12 +6,13 @@ A simple web app that reads a company annual report and explains its money numbe
 
 1. You upload an annual report PDF.
 2. The app reads the text from the PDF.
-3. It shows a dashboard with:
+3. It finds the audited Profit and Loss pages and reads that table with Docling, so the latest year numbers do not mix with last year numbers.
+4. It shows a dashboard with:
    - Total Revenue
    - Total Expenses
    - EBITDA
    - Net Profit / Loss
-4. You can chat with the report and ask questions about it.
+5. You can chat with the report and ask questions about it.
    The app answers in Hinglish (Hindi mixed with English, written in Roman script).
    If a number is not in the report, it says so instead of making up a number.
 
@@ -36,6 +37,8 @@ streamlit run app.py
 
 Then open the link Streamlit shows in your browser.
 
+The first upload can take 1 to 2 minutes, because Docling loads its table-reading models the first time. After that it is faster. If Docling cannot read a table, the app falls back to plain PDF text, so the dashboard still works.
+
 ## Setup: Gemini API key
 
 This app uses Google Gemini AI. You need a free Gemini API key.
@@ -59,7 +62,8 @@ Do not share your API key in public code or in chat.
 
 - Python
 - Streamlit
-- PyPDF2, to read PDF text
+- Docling, to read the Profit and Loss table with its rows and columns
+- PyPDF2, to read PDF text for chat and as a fallback
 - Google Gemini, to find the numbers and answer questions
 - pandas and plotly
 
