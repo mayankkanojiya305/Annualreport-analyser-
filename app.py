@@ -6,6 +6,7 @@ import re
 import io
 import os
 import tempfile
+import time
 
 # API Key setup
 try:
@@ -317,6 +318,16 @@ def get_docling_converter():
     except Exception:
         return None
 
+def docling_gate_ok(md):
+    # Loss-making companies ke P&L me "Loss for the year" likha hota hai,
+    # "Profit for the year" nahi. Dono wording accept karo.
+    md_lower = (md or "").lower()
+    return bool(
+        re.search(r"revenue\s+from\s+operations", md_lower)
+        and re.search(r"(profit|loss)\s*(/\(loss\))?\s*for\s+the\s+(year|period)", md_lower)
+        and re.search(r"total\s+expenses", md_lower)
+    )
+
 def docling_pl_markdown(pdf_bytes, pl_page):
     if not pl_page:
         return ""
@@ -325,31 +336,38 @@ def docling_pl_markdown(pdf_bytes, pl_page):
         return ""
     tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-            tmp.write(pdf_bytes)
-            tmp_path = tmp.name
-        result = converter.convert(tmp_path, page_range=(pl_page, pl_page + 1))
-        return result.document.export_to_markdown()
+        # Poori 500-page PDF Docling ko mat do. Sirf P&L wale pages ki chhoti
+        # PDF banao, conversion bahut fast ho jata hai.
+        reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
+        total_pages = len(reader.pages)
+        def convert_pages(page_numbers):
+            writer = PyPDF2.PdfWriter()
+            for p in page_numbers:
+                if 1 <= p <= total_pages:
+                    writer.add_page(reader.pages[p - 1])
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                writer.write(tmp)
+                path = tmp.name
+            try:
+                result = converter.convert(path)
+                return result.document.export_to_markdown()
+            finally:
+                if os.path.exists(path):
+                    os.remove(path)
+        # Pehle sirf P&L page try karo (zyadaatar P&L ek page par hota hai).
+        md = convert_pages([pl_page])
+        if not docling_gate_ok(md):
+            md = convert_pages([pl_page, pl_page + 1])
+        return md
     except Exception:
         return ""
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
 
 def get_dashboard_text(text, pdf_bytes, pl_page):
     # Pehle Docling se asli P&L table (markdown) nikalo. EBITDA P&L me nahi
     # hota, isliye uska excerpt PyPDF2 text se jodo. Docling fail ho jaye
     # to purana PyPDF2 excerpt tareeka chalega, app rukega nahi.
     md = docling_pl_markdown(pdf_bytes, pl_page)
-    # Loss-making companies ke P&L me "Loss for the year" likha hota hai,
-    # "Profit for the year" nahi. Dono wording accept karo.
-    md_lower = md.lower()
-    has_pl_lines = (
-        re.search(r"revenue\s+from\s+operations", md_lower)
-        and re.search(r"(profit|loss)\s*(/\(loss\))?\s*for\s+the\s+(year|period)", md_lower)
-        and re.search(r"total\s+expenses", md_lower)
-    )
-    if md and has_pl_lines:
+    if md and docling_gate_ok(md):
         ebitda_part = get_ebitda_excerpts(text)
         st.session_state.dashboard_source = "Docling table (P&L pages) + EBITDA excerpts"
         if ebitda_part:
@@ -358,7 +376,60 @@ def get_dashboard_text(text, pdf_bytes, pl_page):
     st.session_state.dashboard_source = "PyPDF2 text excerpt (Docling fallback)"
     return get_dashboard_excerpts(text)
 
+def build_source_caption(base_source, data, validation_notes, dashboard_text):
+    # Caption me source, EBITDA basis, validation notes aur unit note jodo.
+    caption = base_source
+    basis = str((data or {}).get("EBITDA_basis", "")).lower()
+    if basis == "calculated" and not any("EBITDA" in note for note in validation_notes):
+        caption += " | EBITDA P&L se calculate kiya gaya"
+    elif basis == "stated-consolidated":
+        caption += " | EBITDA report me stated (consolidated)"
+    for note in validation_notes:
+        caption += " | " + note
+    unit = detect_statement_unit(dashboard_text, data)
+    unit_notes = {
+        "million": " | PDF unit ₹ million tha, ₹ crore me convert karke dikhaya hai (÷10)",
+        "lakh": " | PDF unit ₹ lakh tha, ₹ crore me convert karke dikhaya hai (÷100)",
+        "thousand": " | PDF unit ₹ thousand tha, ₹ crore me convert karke dikhaya hai",
+        "billion": " | PDF unit ₹ billion tha, ₹ crore me convert karke dikhaya hai",
+        "crore": " | PDF unit ₹ crore hai",
+    }
+    caption += unit_notes.get(unit, " | PDF unit clear nahi, numbers statement unit me hain")
+    return caption, unit
+
+def finalize_dashboard(data, dashboard_text, base_source):
+    # Numbers cross-check karke session me save karo, caption ke saath.
+    data, validation_notes = validate_dashboard_data(data)
+    caption, unit = build_source_caption(base_source, data, validation_notes, dashboard_text)
+    st.session_state.dashboard_data = data
+    st.session_state.dashboard_source = caption
+    st.session_state.dashboard_unit = unit
+    return data
+
+def render_metrics(container, data, unit, heading):
+    with container.container():
+        st.write(heading)
+        row1_col1, row1_col2 = st.columns(2)
+        row1_col1.metric("Total Revenue", format_money(data.get('Total Revenue', 0), unit))
+        row1_col2.metric("Total Expenses", format_money(data.get('Total Expenses', 0), unit))
+        row2_col1, row2_col2 = st.columns(2)
+        row2_col1.metric("EBITDA", format_money(data.get('EBITDA', 0), unit))
+        row2_col2.metric("Net Profit/Loss", format_money(data.get('Net Profit/Loss', 0), unit))
+
+def _num(d, key):
+    try:
+        return float(str((d or {}).get(key, 0)).replace(",", ""))
+    except (TypeError, ValueError):
+        return 0.0
+
 uploaded_file = st.file_uploader("Upload Annual Report (PDF)", type=['pdf'])
+
+# Docling ke models load hone me time lagta hai. App khulte hi load shuru
+# kar do, taaki user ke PDF chunne tak engine taiyaar ho jaye.
+if not st.session_state.get("docling_warmed"):
+    st.session_state.docling_warmed = True
+    with st.spinner("Table engine taiyaar ho raha hai (sirf pehli baar, thoda time lagega)..."):
+        get_docling_converter()
 
 if uploaded_file is not None:
     # Nayi file aayi hai toh sirf ek baar process karo.
@@ -373,9 +444,12 @@ if uploaded_file is not None:
         st.session_state.dashboard_unit = ""
         st.session_state.pdf_text = ""
         
-        with st.spinner("AI puri report padh raha hai... Docling se P&L table nikalne me 1-2 minute lag sakte hain ⏳"):
+        start_time = time.time()
+        fast_slot = st.empty()
+        with st.status("PDF process ho raha hai...", expanded=True) as status:
             try:
-                # Text nikalna (chat ke liye pura text, dashboard ke liye Docling table)
+                # Step 1: PDF ka text nikalo (chat ke liye pura text chahiye)
+                status.write("1/3 PDF padh raha hu...")
                 pdf_bytes = uploaded_file.getvalue()
                 pdf_reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
                 text = ""
@@ -383,52 +457,55 @@ if uploaded_file is not None:
                     text += (pdf_reader.pages[page].extract_text() or "") + "\n"
                 st.session_state.pdf_text = text
                 pl_page = find_pl_page(pdf_reader)
-
-                # Upar ke dashboard ke liye basic summary nikalna.
-                # Docling asli P&L pages ko markdown table me deta hai, isliye
-                # latest year ke numbers purane saal se mix nahi hote.
                 model = genai.GenerativeModel(get_best_model())
-                dashboard_text = get_dashboard_text(text, pdf_bytes, pl_page)
-                dashboard_data = extract_dashboard(model, dashboard_text)
-                # Docling table kabhi adhoora nikalta hai (Total Expenses 0).
-                # Aisa ho to PyPDF2 fallback text se ek baar dobara try karo.
-                def _num(d, key):
-                    try:
-                        return float(str((d or {}).get(key, 0)).replace(",", ""))
-                    except (TypeError, ValueError):
-                        return 0.0
-                if dashboard_data is not None and st.session_state.dashboard_source.startswith("Docling") and (_num(dashboard_data, "Total Expenses") == 0 or _num(dashboard_data, "Total Revenue") == 0):
-                    fallback_text = get_dashboard_excerpts(text)
-                    retry_data = extract_dashboard(model, fallback_text)
-                    if retry_data is not None and _num(retry_data, "Total Expenses") != 0:
-                        dashboard_data = retry_data
-                        dashboard_text = fallback_text
-                        st.session_state.dashboard_source = "PyPDF2 text excerpt (Docling table adhoora tha, fallback use kiya)"
-                if dashboard_data is None:
+
+                # Step 2: Fast result. PyPDF2 text se turant numbers nikalo
+                # aur dashboard dikha do, taaki user ko 3-4 minute na rukna pade.
+                status.write("2/3 Fast numbers nikal raha hu...")
+                fast_text = get_dashboard_excerpts(text)
+                fast_data = extract_dashboard(model, fast_text)
+                have_fast = False
+                if fast_data is not None and _num(fast_data, "Total Revenue") != 0:
+                    fast_data = finalize_dashboard(fast_data, fast_text, "Fast result (PyPDF2 text) | Docling verification chal raha hai")
+                    render_metrics(fast_slot, fast_data, st.session_state.dashboard_unit, "### 📊 Quick Overview (fast result, verification chal raha hai...)")
+                    have_fast = True
+                    status.write(f"Fast dashboard taiyaar hai ({int(time.time() - start_time)} second me). Ab table se verify kar raha hu...")
+
+                # Step 3: Docling se asli P&L table nikal kar verify karo.
+                # Docling result sahi ho to dashboard usse update ho jayega.
+                status.write("3/3 P&L table se verify kar raha hu (pehli baar slow hota hai)...")
+                fast_caption = st.session_state.dashboard_source
+                fast_unit = st.session_state.dashboard_unit
+                docling_text = get_dashboard_text(text, pdf_bytes, pl_page)
+                docling_ok = st.session_state.dashboard_source.startswith("Docling")
+                if docling_ok:
+                    doc_data = extract_dashboard(model, docling_text)
+                    # Docling table kabhi adhoora nikalta hai (Total Expenses 0).
+                    # Aisa ho to fast result hi final rakho.
+                    if doc_data is not None and _num(doc_data, "Total Expenses") != 0 and _num(doc_data, "Total Revenue") != 0:
+                        finalize_dashboard(doc_data, docling_text, "Docling table (P&L pages) + EBITDA excerpts")
+                        status.write("Verification ho gaya. Dashboard final hai.")
+                    elif have_fast:
+                        st.session_state.dashboard_source = fast_caption.replace(" | Docling verification chal raha hai", " | Docling table adhoora tha, fast result final hai")
+                        st.session_state.dashboard_unit = fast_unit
+                        status.write("Docling table adhoora nikla, fast result hi final hai.")
+                elif have_fast:
+                    st.session_state.dashboard_source = fast_caption.replace(" | Docling verification chal raha hai", " | Docling se table nahi mila, fast result final hai")
+                    st.session_state.dashboard_unit = fast_unit
+                    status.write("Docling se table nahi mila, fast result hi final hai.")
+
+                fast_slot.empty()
+                if st.session_state.dashboard_data:
+                    status.update(label=f"Dashboard taiyaar hai (kul {int(time.time() - start_time)} second lage)", state="complete")
+                else:
                     # Fail hone par current_file reset karo taaki dobara try ho sake
                     st.session_state.current_file = ""
+                    status.update(label="Dashboard numbers nahi mile", state="error")
                     st.error("Dashboard numbers nahi mile. PDF dobara upload karke try karo.")
-                else:
-                    dashboard_data, validation_notes = validate_dashboard_data(dashboard_data)
-                    st.session_state.dashboard_data = dashboard_data
-                    basis = str(st.session_state.dashboard_data.get("EBITDA_basis", "")).lower()
-                    if basis == "calculated" and not any("EBITDA" in note for note in validation_notes):
-                        st.session_state.dashboard_source += " | EBITDA P&L se calculate kiya gaya"
-                    elif basis == "stated-consolidated":
-                        st.session_state.dashboard_source += " | EBITDA report me stated (consolidated)"
-                    for note in validation_notes:
-                        st.session_state.dashboard_source += " | " + note
-                    st.session_state.dashboard_unit = detect_statement_unit(dashboard_text, st.session_state.dashboard_data)
-                    unit_notes = {
-                        "million": " | PDF unit ₹ million tha, ₹ crore me convert karke dikhaya hai (÷10)",
-                        "lakh": " | PDF unit ₹ lakh tha, ₹ crore me convert karke dikhaya hai (÷100)",
-                        "thousand": " | PDF unit ₹ thousand tha, ₹ crore me convert karke dikhaya hai",
-                        "billion": " | PDF unit ₹ billion tha, ₹ crore me convert karke dikhaya hai",
-                        "crore": " | PDF unit ₹ crore hai",
-                    }
-                    st.session_state.dashboard_source += unit_notes.get(st.session_state.dashboard_unit, " | PDF unit clear nahi, numbers statement unit me hain")
             except Exception as e:
+                fast_slot.empty()
                 st.session_state.current_file = ""
+                status.update(label="Error aa gaya", state="error")
                 st.error(f"Error reading file: {e}")
 
     # --- PART 1: Top Dashboard ---
