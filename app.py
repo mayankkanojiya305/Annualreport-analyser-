@@ -255,6 +255,30 @@ def validate_dashboard_data(data):
 
     return data, notes
 
+def extract_dashboard(model, dashboard_text):
+    # Dashboard prompt ek jagah rakho taaki Docling table adhoora nikle
+    # to fallback text se dobara try ho sake.
+    prompt = f"""
+    Extract basic financial metrics from this annual report. Return ONLY a valid JSON.
+    Use the AUDITED CONSOLIDATED figures for the latest financial year if they are present.
+    Prefer the Consolidated Statement of Profit and Loss over proforma highlights.
+    The Profit and Loss may be given as a markdown table with separate year columns. Use the latest financial year column only.
+    Total Revenue means Revenue from operations. Total Expenses means Total expenses in that statement.
+    EBITDA: decide the EBITDA_basis first. A stated EBITDA counts as consolidated-basis only if the text around it says consolidated, or the revenue figure near it matches the consolidated Revenue from operations in the P&L table. Do not use EBITDA (Pre-IndAS 116) as EBITDA, and do not use a percentage.
+    If a consolidated-basis EBITDA value is stated, set EBITDA_basis to "stated-consolidated" and use that value.
+    If no consolidated-basis EBITDA is stated, or the only stated EBITDA is standalone/company-only (the revenue near it differs from the consolidated Revenue from operations), set EBITDA_basis to "calculated" and calculate consolidated EBITDA from the P&L table: Profit before exceptional items and tax + Finance costs + Depreciation and amortisation expense - Other income. If the statement has no "before exceptional items" line, use Profit before tax and add back exceptional losses or subtract exceptional gains shown in the statement.
+    Do not return 0 for EBITDA if the P&L table contains the components needed for this calculation.
+    Net Profit/Loss means Profit for the year.
+    Also return these Profit and Loss components in the same unit, using 0 only if truly absent: Total Income, Other Income, Profit Before Exceptional Items and Tax, Finance Costs, Depreciation and Amortisation. If the statement has no "before exceptional items" line, compute Profit Before Exceptional Items and Tax as Profit Before Tax minus Exceptional Items, treating an exceptional gain as positive and an exceptional loss as negative.
+    Unit means the money unit stated in the Profit and Loss statement header, for example million, crore or lakh.
+    Return the money numbers only, without commas or currency symbols, in that same statement unit. The app converts them to crore for display.
+    If a figure is not in the text, use 0. Do not invent numbers.
+    Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0, "Total Income": 0, "Other Income": 0, "Profit Before Exceptional Items and Tax": 0, "Finance Costs": 0, "Depreciation and Amortisation": 0}}
+    Text: {dashboard_text}
+    """
+    response = model.generate_content(prompt)
+    return parse_dashboard_json(response.text)
+
 def find_pl_page(pdf_reader):
     # Audited P&L kis PDF page par hai? Docling ko sirf wahi pages denge,
     # puri 500-page report convert karna bahut slow hoga.
@@ -316,7 +340,15 @@ def get_dashboard_text(text, pdf_bytes, pl_page):
     # hota, isliye uska excerpt PyPDF2 text se jodo. Docling fail ho jaye
     # to purana PyPDF2 excerpt tareeka chalega, app rukega nahi.
     md = docling_pl_markdown(pdf_bytes, pl_page)
-    if md and "revenue from operations" in md.lower() and "profit for the year" in md.lower():
+    # Loss-making companies ke P&L me "Loss for the year" likha hota hai,
+    # "Profit for the year" nahi. Dono wording accept karo.
+    md_lower = md.lower()
+    has_pl_lines = (
+        re.search(r"revenue\s+from\s+operations", md_lower)
+        and re.search(r"(profit|loss)\s*(/\(loss\))?\s*for\s+the\s+(year|period)", md_lower)
+        and re.search(r"total\s+expenses", md_lower)
+    )
+    if md and has_pl_lines:
         ebitda_part = get_ebitda_excerpts(text)
         st.session_state.dashboard_source = "Docling table (P&L pages) + EBITDA excerpts"
         if ebitda_part:
@@ -356,26 +388,21 @@ if uploaded_file is not None:
                 # latest year ke numbers purane saal se mix nahi hote.
                 model = genai.GenerativeModel(get_best_model())
                 dashboard_text = get_dashboard_text(text, pdf_bytes, pl_page)
-                prompt = f"""
-                Extract basic financial metrics from this annual report. Return ONLY a valid JSON.
-                Use the AUDITED CONSOLIDATED figures for the latest financial year if they are present.
-                Prefer the Consolidated Statement of Profit and Loss over proforma highlights.
-                The Profit and Loss may be given as a markdown table with separate year columns. Use the latest financial year column only.
-                Total Revenue means Revenue from operations. Total Expenses means Total expenses in that statement.
-                EBITDA: decide the EBITDA_basis first. A stated EBITDA counts as consolidated-basis only if the text around it says consolidated, or the revenue figure near it matches the consolidated Revenue from operations in the P&L table. Do not use EBITDA (Pre-IndAS 116) as EBITDA, and do not use a percentage.
-                If a consolidated-basis EBITDA value is stated, set EBITDA_basis to "stated-consolidated" and use that value.
-                If no consolidated-basis EBITDA is stated, or the only stated EBITDA is standalone/company-only (the revenue near it differs from the consolidated Revenue from operations), set EBITDA_basis to "calculated" and calculate consolidated EBITDA from the P&L table: Profit before exceptional items and tax + Finance costs + Depreciation and amortisation expense - Other income. If the statement has no "before exceptional items" line, use Profit before tax and add back exceptional losses or subtract exceptional gains shown in the statement.
-                Do not return 0 for EBITDA if the P&L table contains the components needed for this calculation.
-                Net Profit/Loss means Profit for the year.
-                Also return these Profit and Loss components in the same unit, using 0 only if truly absent: Total Income, Other Income, Profit Before Exceptional Items and Tax, Finance Costs, Depreciation and Amortisation. If the statement has no "before exceptional items" line, compute Profit Before Exceptional Items and Tax as Profit Before Tax minus Exceptional Items, treating an exceptional gain as positive and an exceptional loss as negative.
-                Unit means the money unit stated in the Profit and Loss statement header, for example million, crore or lakh.
-                Return the money numbers only, without commas or currency symbols, in that same statement unit. The app converts them to crore for display.
-                If a figure is not in the text, use 0. Do not invent numbers.
-                Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0, "Total Income": 0, "Other Income": 0, "Profit Before Exceptional Items and Tax": 0, "Finance Costs": 0, "Depreciation and Amortisation": 0}}
-                Text: {dashboard_text}
-                """
-                response = model.generate_content(prompt)
-                dashboard_data = parse_dashboard_json(response.text)
+                dashboard_data = extract_dashboard(model, dashboard_text)
+                # Docling table kabhi adhoora nikalta hai (Total Expenses 0).
+                # Aisa ho to PyPDF2 fallback text se ek baar dobara try karo.
+                def _num(d, key):
+                    try:
+                        return float(str((d or {}).get(key, 0)).replace(",", ""))
+                    except (TypeError, ValueError):
+                        return 0.0
+                if dashboard_data is not None and st.session_state.dashboard_source.startswith("Docling") and (_num(dashboard_data, "Total Expenses") == 0 or _num(dashboard_data, "Total Revenue") == 0):
+                    fallback_text = get_dashboard_excerpts(text)
+                    retry_data = extract_dashboard(model, fallback_text)
+                    if retry_data is not None and _num(retry_data, "Total Expenses") != 0:
+                        dashboard_data = retry_data
+                        dashboard_text = fallback_text
+                        st.session_state.dashboard_source = "PyPDF2 text excerpt (Docling table adhoora tha, fallback use kiya)"
                 if dashboard_data is None:
                     # Fail hone par current_file reset karo taaki dobara try ho sake
                     st.session_state.current_file = ""
