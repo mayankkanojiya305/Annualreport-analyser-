@@ -177,6 +177,7 @@ def get_notes_excerpts(text, anchors=None):
         "EMPLOYEE BENEFITS EXPENSE NOTE": (r"employee\s+benefits?\s+expense", ["salaries", "provident", "gratuity", "share based", "wages", "bonus"]),
         "OTHER EXPENSES NOTE": (r"other\s+expenses", ["rent", "advertis", "marketing", "promotion", "power", "freight", "professional", "travelling", "logistics", "insurance", "repairs"]),
         "FINANCE COSTS NOTE": (r"finance\s+costs", ["interest on", "borrowings", "lease", "unwinding", "bank charges"]),
+        "SEGMENT NOTE": (r"segment\s+revenue", ["marketplace", "segment", "total segment revenue", "segment results", "external customers"]),
     }
     parts = []
     lower = text.lower()
@@ -348,6 +349,7 @@ def validate_dashboard_data(data):
     pl_lines = data.get("PL_Lines") or []
     checks = [
         ("Revenue note", note_total(data.get("Revenue_Breakup")), revenue),
+        ("Segment revenue", note_total(data.get("Segment_Revenue")), revenue),
         ("Other income note", note_total(data.get("Other_Income_Breakup")), other_income),
         ("Employee note", note_total(data.get("Employee_Cost")), line_value(pl_lines, "employee")),
         ("Other expenses note", note_total(data.get("Other_Expenses")), line_value(pl_lines, "other expenses")),
@@ -381,12 +383,14 @@ def extract_dashboard(model, dashboard_text):
     - "Employee_Cost": every line of the Employee benefits expense note (salaries and wages, provident fund, gratuity, share based payment etc.) including its Total line, in the same label/current/previous format.
     - "Other_Expenses": every line of the Other expenses note (advertising, marketing, rent, power and fuel, freight, professional fees etc.) including its Total line, in the same format.
     - "Finance_Costs": every line of the Finance costs note including its Total line, in the same format.
+    - "Segment_Revenue": from the Segment note, every segment's revenue line (for example Marketplace, New Initiatives, India, International) including the Total segment revenue line, in the same label/current/previous format. Use external customer revenue if the note separates it.
+    - "Segment_Result": from the Segment note, every segment's profit or loss line (segment results) including the total, in the same format. Use negative numbers for losses.
     - "EPS_Basic" and "EPS_Diluted": earnings per share for the latest year in rupees (do not convert these).
     If a note is not in the text, return an empty list for it. Do not invent lines or numbers.
     Unit means the money unit stated in the Profit and Loss statement header, for example million, crore or lakh.
     Return the money numbers only, without commas or currency symbols, in that same statement unit. The app converts them to crore for display.
     If a figure is not in the text, use 0. Do not invent numbers.
-    Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0, "Total Income": 0, "Other Income": 0, "Profit Before Exceptional Items and Tax": 0, "Finance Costs": 0, "Depreciation and Amortisation": 0, "EPS_Basic": 0, "EPS_Diluted": 0, "PL_Lines": [], "Revenue_Breakup": [], "Other_Income_Breakup": [], "Employee_Cost": [], "Other_Expenses": [], "Finance_Costs": []}}
+    Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0, "Total Income": 0, "Other Income": 0, "Profit Before Exceptional Items and Tax": 0, "Finance Costs": 0, "Depreciation and Amortisation": 0, "EPS_Basic": 0, "EPS_Diluted": 0, "PL_Lines": [], "Revenue_Breakup": [], "Other_Income_Breakup": [], "Segment_Revenue": [], "Segment_Result": [], "Employee_Cost": [], "Other_Expenses": [], "Finance_Costs": []}}
     Text: {dashboard_text}
     """
     response = model.generate_content(prompt)
@@ -478,7 +482,7 @@ def get_dashboard_text(text, pdf_bytes, pl_page):
     # hota, isliye uska excerpt PyPDF2 text se jodo. Docling fail ho jaye
     # to purana PyPDF2 excerpt tareeka chalega, app rukega nahi.
     md = docling_pl_markdown(pdf_bytes, pl_page)
-    notes_part = get_notes_excerpts(text, {"REVENUE FROM OPERATIONS NOTE": revenue_anchor_value(text)})
+    notes_part = get_notes_excerpts(text, {"REVENUE FROM OPERATIONS NOTE": revenue_anchor_value(text), "SEGMENT NOTE": revenue_anchor_value(text)})
     if md and docling_gate_ok(md):
         ebitda_part = get_ebitda_excerpts(text)
         st.session_state.dashboard_source = "Docling table (P&L pages) + EBITDA excerpts"
@@ -621,6 +625,16 @@ def render_detail_sections(data, unit):
     if other_income_lines:
         st.write("### 💵 Other Income ka Bifurcation")
         st.dataframe(lines_dataframe(other_income_lines, unit), hide_index=True, use_container_width=True)
+    segment_rev_lines = data.get("Segment_Revenue") or []
+    segment_res_lines = data.get("Segment_Result") or []
+    if segment_rev_lines:
+        st.write("### 🧩 Segment-wise Revenue")
+        st.caption("Company ke har business hisse (segment) se kitna revenue aaya.")
+        st.dataframe(lines_dataframe(segment_rev_lines, unit), hide_index=True, use_container_width=True)
+    if segment_res_lines:
+        st.write("### 🧩 Segment-wise Profit/Loss")
+        st.caption("Har segment ne kitna profit ya loss kiya.")
+        st.dataframe(lines_dataframe(segment_res_lines, unit), hide_index=True, use_container_width=True)
     if pl_lines:
         st.write("### 🧾 Poora P&L Statement")
         st.dataframe(lines_dataframe(pl_lines, unit), hide_index=True, use_container_width=True)
@@ -703,7 +717,7 @@ if uploaded_file is not None:
                 # aur dashboard dikha do, taaki user ko 3-4 minute na rukna pade.
                 status.write("2/3 Fast numbers nikal raha hu...")
                 fast_text = get_dashboard_excerpts(text)
-                notes_part = get_notes_excerpts(text, {"REVENUE FROM OPERATIONS NOTE": revenue_anchor_value(text)})
+                notes_part = get_notes_excerpts(text, {"REVENUE FROM OPERATIONS NOTE": revenue_anchor_value(text), "SEGMENT NOTE": revenue_anchor_value(text)})
                 if notes_part:
                     fast_text += "\n\n" + notes_part
                 fast_data = extract_dashboard(model, fast_text)
