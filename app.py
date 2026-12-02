@@ -435,12 +435,14 @@ if uploaded_file is not None:
     if st.session_state.dashboard_data:
         st.write("### 📊 Quick Overview")
         d = st.session_state.dashboard_data
-        col1, col2, col3, col4 = st.columns(4)
         unit = st.session_state.dashboard_unit
-        col1.metric("Total Revenue", format_money(d.get('Total Revenue', 0), unit))
-        col2.metric("Total Expenses", format_money(d.get('Total Expenses', 0), unit))
-        col3.metric("EBITDA", format_money(d.get('EBITDA', 0), unit))
-        col4.metric("Net Profit/Loss", format_money(d.get('Net Profit/Loss', 0), unit))
+        # Phone par 4 columns me numbers kat jate hain, isliye 2x2 grid rakho
+        row1_col1, row1_col2 = st.columns(2)
+        row1_col1.metric("Total Revenue", format_money(d.get('Total Revenue', 0), unit))
+        row1_col2.metric("Total Expenses", format_money(d.get('Total Expenses', 0), unit))
+        row2_col1, row2_col2 = st.columns(2)
+        row2_col1.metric("EBITDA", format_money(d.get('EBITDA', 0), unit))
+        row2_col2.metric("Net Profit/Loss", format_money(d.get('Net Profit/Loss', 0), unit))
         if st.session_state.dashboard_source:
             st.caption(f"Numbers kahan se aaye: {st.session_state.dashboard_source}")
         st.divider()
