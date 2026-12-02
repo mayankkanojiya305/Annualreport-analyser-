@@ -1,4 +1,5 @@
 import streamlit as st
+import pandas as pd
 import google.generativeai as genai
 import PyPDF2
 import json
@@ -151,6 +152,44 @@ def normalize_unit(unit_text):
         return "crore"
     return ""
 
+def get_notes_excerpts(text):
+    # Kharch ka bifurcation P&L ke baad wale notes me hota hai: employee
+    # benefits note, other expenses note (marketing yahi hota hai) aur
+    # finance costs note. Har note ka sabse achha window nikalo.
+    # P&L statement wale windows skip karo, note wale khaas shabdon
+    # (salaries, rent, interest...) wale windows ko zyada score do.
+    patterns = {
+        "EMPLOYEE BENEFITS EXPENSE NOTE": (r"employee\s+benefits?\s+expense", ["salaries", "provident", "gratuity", "share based", "wages", "bonus"]),
+        "OTHER EXPENSES NOTE": (r"other\s+expenses", ["rent", "advertis", "marketing", "promotion", "power", "freight", "professional", "travelling", "logistics", "insurance", "repairs"]),
+        "FINANCE COSTS NOTE": (r"finance\s+costs", ["interest on", "borrowings", "lease", "unwinding", "bank charges"]),
+    }
+    parts = []
+    lower = text.lower()
+    for label, (pat, keywords) in patterns.items():
+        best, best_score = "", -1
+        for m in re.finditer(pat, lower):
+            window = text[m.start(): m.start() + 5000]
+            wlow = window.lower()
+            if "revenue from operations" in wlow and "total income" in wlow:
+                continue  # ye P&L statement hai, note nahi
+            if "profit before" in wlow and "total expenses" in wlow:
+                continue  # ye P&L ka aage wala hissa hai, note nahi
+            nums = len(re.findall(r"\d[\d,]*\.\d{2}", window))
+            kw_hits = sum(1 for k in keywords if k in wlow)
+            # Numbers ki ginti ko cap karo, warna Schedule III jaisi badi
+            # tables asli note ko hara deti hain. Note wale shabdon ko
+            # sabse zyada weight do.
+            score = min(nums, 25) + (5 if "total" in wlow else 0) + kw_hits * 15
+            if "year ended" in wlow[:400]:
+                score += 6
+            if "year ended" in wlow[:150]:
+                score += 15  # heading ke turant baad Year ended = note table
+            if score > best_score:
+                best, best_score = window, score
+        if best and best_score >= 8:
+            parts.append(f"--- {label} ---\n\n{best}")
+    return "\n\n".join(parts)
+
 def detect_statement_unit(dashboard_text, data):
     # Dashboard hamesha Rs crore me dikhega. Pehle Gemini ka bataya Unit lo,
     # warna P&L header ke shuru wale hisse se unit dhoondho.
@@ -255,6 +294,39 @@ def validate_dashboard_data(data):
             data["EBITDA"] = round(pbt_before_exceptional + finance_costs + depreciation - other_income, 2)
             notes.append("EBITDA P&L components se code me calculate kiya")
 
+    # Notes ke total P&L ki line se match hone chahiye. Mismatch ho to
+    # caption me bata do, taaki user numbers dhyan se dekhe.
+    def line_value(lines, keyword):
+        for ln in lines or []:
+            if keyword in str(ln.get("label", "")).lower():
+                try:
+                    return float(str(ln.get("current", 0)).replace(",", ""))
+                except (TypeError, ValueError):
+                    return 0.0
+        return 0.0
+
+    def note_total(lines):
+        total = line_value(lines, "total")
+        if total:
+            return total
+        s = 0.0
+        for ln in lines or []:
+            try:
+                s += float(str(ln.get("current", 0)).replace(",", ""))
+            except (TypeError, ValueError):
+                pass
+        return s
+
+    pl_lines = data.get("PL_Lines") or []
+    checks = [
+        ("Employee note", note_total(data.get("Employee_Cost")), line_value(pl_lines, "employee")),
+        ("Other expenses note", note_total(data.get("Other_Expenses")), line_value(pl_lines, "other expenses")),
+        ("Finance costs note", note_total(data.get("Finance_Costs")), num("Finance Costs")),
+    ]
+    for name, note_val, pl_val in checks:
+        if note_val and pl_val and abs(note_val - pl_val) > max(1.0, abs(pl_val) * 0.01):
+            notes.append(f"{name} ka total P&L se match nahi hua, bifurcation dhyan se dekho")
+
     return data, notes
 
 def extract_dashboard(model, dashboard_text):
@@ -272,10 +344,17 @@ def extract_dashboard(model, dashboard_text):
     Do not return 0 for EBITDA if the P&L table contains the components needed for this calculation.
     Net Profit/Loss means Profit for the year.
     Also return these Profit and Loss components in the same unit, using 0 only if truly absent: Total Income, Other Income, Profit Before Exceptional Items and Tax, Finance Costs, Depreciation and Amortisation. If the statement has no "before exceptional items" line, compute Profit Before Exceptional Items and Tax as Profit Before Tax minus Exceptional Items, treating an exceptional gain as positive and an exceptional loss as negative.
+    Also extract the FULL Profit and Loss statement and the expense note bifurcations:
+    - "PL_Lines": every line of the Consolidated Statement of Profit and Loss in order, each as {{"label": "exact label from statement", "current": latest year value, "previous": previous year value}}. Include revenue breakup lines, other income, total income, every expense line, total expenses, profit before exceptional items and tax, exceptional items, profit before tax, tax lines, profit for the year, other comprehensive income and total comprehensive income if present. Use negative numbers for losses or amounts shown in brackets. Do not skip any line that has a value.
+    - "Employee_Cost": every line of the Employee benefits expense note (salaries and wages, provident fund, gratuity, share based payment etc.) including its Total line, in the same label/current/previous format.
+    - "Other_Expenses": every line of the Other expenses note (advertising, marketing, rent, power and fuel, freight, professional fees etc.) including its Total line, in the same format.
+    - "Finance_Costs": every line of the Finance costs note including its Total line, in the same format.
+    - "EPS_Basic" and "EPS_Diluted": earnings per share for the latest year in rupees (do not convert these).
+    If a note is not in the text, return an empty list for it. Do not invent lines or numbers.
     Unit means the money unit stated in the Profit and Loss statement header, for example million, crore or lakh.
     Return the money numbers only, without commas or currency symbols, in that same statement unit. The app converts them to crore for display.
     If a figure is not in the text, use 0. Do not invent numbers.
-    Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0, "Total Income": 0, "Other Income": 0, "Profit Before Exceptional Items and Tax": 0, "Finance Costs": 0, "Depreciation and Amortisation": 0}}
+    Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0, "Total Income": 0, "Other Income": 0, "Profit Before Exceptional Items and Tax": 0, "Finance Costs": 0, "Depreciation and Amortisation": 0, "EPS_Basic": 0, "EPS_Diluted": 0, "PL_Lines": [], "Employee_Cost": [], "Other_Expenses": [], "Finance_Costs": []}}
     Text: {dashboard_text}
     """
     response = model.generate_content(prompt)
@@ -367,14 +446,21 @@ def get_dashboard_text(text, pdf_bytes, pl_page):
     # hota, isliye uska excerpt PyPDF2 text se jodo. Docling fail ho jaye
     # to purana PyPDF2 excerpt tareeka chalega, app rukega nahi.
     md = docling_pl_markdown(pdf_bytes, pl_page)
+    notes_part = get_notes_excerpts(text)
     if md and docling_gate_ok(md):
         ebitda_part = get_ebitda_excerpts(text)
         st.session_state.dashboard_source = "Docling table (P&L pages) + EBITDA excerpts"
+        result = md
         if ebitda_part:
-            return md + "\n\n--- EBITDA EXCERPTS ---\n\n" + ebitda_part
-        return md
+            result += "\n\n--- EBITDA EXCERPTS ---\n\n" + ebitda_part
+        if notes_part:
+            result += "\n\n" + notes_part
+        return result
     st.session_state.dashboard_source = "PyPDF2 text excerpt (Docling fallback)"
-    return get_dashboard_excerpts(text)
+    result = get_dashboard_excerpts(text)
+    if notes_part:
+        result += "\n\n" + notes_part
+    return result
 
 def build_source_caption(base_source, data, validation_notes, dashboard_text):
     # Caption me source, EBITDA basis, validation notes aur unit note jodo.
@@ -415,6 +501,109 @@ def render_metrics(container, data, unit, heading):
         row2_col1, row2_col2 = st.columns(2)
         row2_col1.metric("EBITDA", format_money(data.get('EBITDA', 0), unit))
         row2_col2.metric("Net Profit/Loss", format_money(data.get('Net Profit/Loss', 0), unit))
+
+def lines_dataframe(lines, unit):
+    # P&L / note lines ko table banao: current year, previous year, change %.
+    rows = []
+    for ln in lines or []:
+        label = str(ln.get("label", "")).strip()
+        if not label:
+            continue
+        cur = _num(ln, "current")
+        prev = _num(ln, "previous")
+        change = round((cur - prev) / abs(prev) * 100, 1) if prev else None
+        rows.append({
+            "Item": label,
+            "Current Year (₹ cr)": round(to_crore(cur, unit), 2),
+            "Previous Year (₹ cr)": round(to_crore(prev, unit), 2),
+            "Change %": change,
+        })
+    return pd.DataFrame(rows)
+
+def find_line(lines, keywords):
+    # Label me keyword wali pehli line ka current value do.
+    for ln in lines or []:
+        label = str(ln.get("label", "")).lower()
+        if any(k in label for k in keywords):
+            return _num(ln, "current")
+    return 0.0
+
+def note_total_value(lines):
+    total = find_line(lines, ["total"])
+    if total:
+        return total
+    return sum(_num(ln, "current") for ln in lines or [])
+
+def render_detail_sections(data, unit):
+    # 4 metrics ke baad poori detail: ratios, poora P&L, kharch ka
+    # bifurcation aur kharch ka chart.
+    revenue = _num(data, "Total Revenue")
+    ebitda = _num(data, "EBITDA")
+    pat = _num(data, "Net Profit/Loss")
+    pl_lines = data.get("PL_Lines") or []
+    employee_lines = data.get("Employee_Cost") or []
+    other_lines = data.get("Other_Expenses") or []
+    finance_lines = data.get("Finance_Costs") or []
+
+    st.write("### 📈 Important Ratios")
+    rev_prev = 0.0
+    for ln in pl_lines:
+        if "revenue from operations" in str(ln.get("label", "")).lower():
+            rev_prev = _num(ln, "previous")
+            break
+    rev_growth = round((revenue - rev_prev) / abs(rev_prev) * 100, 1) if rev_prev else None
+    emp_total = note_total_value(employee_lines) or find_line(pl_lines, ["employee"])
+    r1c1, r1c2 = st.columns(2)
+    r1c1.metric("EBITDA Margin", f"{ebitda / revenue * 100:.1f}%" if revenue else "—")
+    r1c2.metric("Net Profit Margin", f"{pat / revenue * 100:.1f}%" if revenue else "—")
+    r2c1, r2c2 = st.columns(2)
+    r2c1.metric("Revenue Growth (YoY)", f"{rev_growth:+.1f}%" if rev_growth is not None else "—")
+    r2c2.metric("Employee Cost (Revenue ka %)", f"{emp_total / revenue * 100:.1f}%" if revenue and emp_total else "—")
+    marketing = sum(
+        _num(ln, "current") for ln in other_lines
+        if any(k in str(ln.get("label", "")).lower() for k in ["advertis", "marketing", "promotion", "brand"])
+    )
+    if marketing:
+        st.info(f"📣 Marketing/Advertising kharch: {format_money(marketing, unit)} (Revenue ka {marketing / revenue * 100:.1f}%)" if revenue else f"📣 Marketing/Advertising kharch: {format_money(marketing, unit)}")
+    eps_b = _num(data, "EPS_Basic")
+    eps_d = _num(data, "EPS_Diluted")
+    if eps_b or eps_d:
+        st.caption(f"EPS: Basic ₹{eps_b:.2f} | Diluted ₹{eps_d:.2f} (per share)")
+
+    if pl_lines:
+        st.write("### 🧾 Poora P&L Statement")
+        st.dataframe(lines_dataframe(pl_lines, unit), hide_index=True, use_container_width=True)
+    if employee_lines:
+        st.write("### 👥 Employee Kharch ka Bifurcation")
+        st.dataframe(lines_dataframe(employee_lines, unit), hide_index=True, use_container_width=True)
+    if other_lines:
+        st.write("### 🛒 Other Expenses ka Bifurcation")
+        st.caption("Marketing/Advertising ka kharch isi table me hota hai.")
+        st.dataframe(lines_dataframe(other_lines, unit), hide_index=True, use_container_width=True)
+    if finance_lines:
+        st.write("### 🏦 Finance Costs ka Bifurcation")
+        st.dataframe(lines_dataframe(finance_lines, unit), hide_index=True, use_container_width=True)
+
+    # Kharch kahan gaya: P&L ki expense lines (Total Income ke baad se
+    # Total Expenses tak) ka bar chart.
+    expense_rows = []
+    in_expenses = False
+    for ln in pl_lines:
+        label = str(ln.get("label", "")).strip()
+        low = label.lower()
+        if "total income" in low:
+            in_expenses = True
+            continue
+        if "total expenses" in low:
+            break
+        if in_expenses and label:
+            val = to_crore(_num(ln, "current"), unit)
+            if val:
+                expense_rows.append({"Kharch": label, "₹ crore": round(val, 2)})
+    if expense_rows:
+        st.write("### 📊 Kharch kahan gaya (₹ crore)")
+        chart_df = pd.DataFrame(expense_rows).set_index("Kharch")
+        st.bar_chart(chart_df)
 
 def _num(d, key):
     try:
@@ -463,6 +652,9 @@ if uploaded_file is not None:
                 # aur dashboard dikha do, taaki user ko 3-4 minute na rukna pade.
                 status.write("2/3 Fast numbers nikal raha hu...")
                 fast_text = get_dashboard_excerpts(text)
+                notes_part = get_notes_excerpts(text)
+                if notes_part:
+                    fast_text += "\n\n" + notes_part
                 fast_data = extract_dashboard(model, fast_text)
                 have_fast = False
                 if fast_data is not None and _num(fast_data, "Total Revenue") != 0:
@@ -522,6 +714,7 @@ if uploaded_file is not None:
         row2_col2.metric("Net Profit/Loss", format_money(d.get('Net Profit/Loss', 0), unit))
         if st.session_state.dashboard_source:
             st.caption(f"Numbers kahan se aaye: {st.session_state.dashboard_source}")
+        render_detail_sections(d, unit)
         st.divider()
 
         # --- PART 2: AI Chat Interface ---
