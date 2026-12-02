@@ -10,7 +10,9 @@ import tempfile
 
 # API Key setup
 try:
-    genai.configure(api_key=st.secrets["GEMINI_API_KEY"])
+    # transport="rest" rakho: default gRPC kuch networks par SSL error deta hai,
+    # REST har jagah chalta hai.
+    genai.configure(api_key=st.secrets["GEMINI_API_KEY"], transport="rest")
 except:
     st.error("API Key not found in Secrets!")
 
