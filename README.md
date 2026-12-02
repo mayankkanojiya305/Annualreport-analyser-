@@ -43,6 +43,8 @@ The first upload can take 1 to 2 minutes, because Docling loads its table-readin
 
 For EBITDA, the app first looks for a consolidated EBITDA value stated in the report. If the report does not state one (or states only a standalone company figure), the app calculates consolidated EBITDA from the Profit and Loss table and says so under the dashboard.
 
+The app also cross-checks its own numbers before showing them: Revenue must equal Total Income minus Other Income, and a calculated EBITDA is rebuilt from the Profit and Loss components in code. If the AI misreads a digit, the dashboard corrects it and notes the correction under the numbers.
+
 ## Setup: Gemini API key
 
 This app uses Google Gemini AI. You need a free Gemini API key.

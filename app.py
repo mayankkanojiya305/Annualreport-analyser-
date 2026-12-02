@@ -32,10 +32,18 @@ if "dashboard_unit" not in st.session_state:
     st.session_state.dashboard_unit = ""
 
 def get_best_model():
-    # Large PDFs ke liye 'flash' model sabse best aur fast hota hai
-    for m in genai.list_models():
-        if 'generateContent' in m.supported_generation_methods and 'flash' in m.name:
-            return m.name
+    # Large PDFs ke liye 'flash' model sabse best aur fast hota hai.
+    # gemini-2.5-flash ko pehle rakho, list ke order par bharosa mat karo.
+    try:
+        names = [m.name for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
+    except Exception:
+        return "gemini-2.5-flash"
+    for preferred in ("models/gemini-2.5-flash", "gemini-2.5-flash"):
+        if preferred in names:
+            return preferred
+    for name in names:
+        if 'flash' in name:
+            return name
     return "gemini-2.5-flash"
 
 def get_dashboard_excerpts(text):
@@ -44,27 +52,45 @@ def get_dashboard_excerpts(text):
     lower = text.lower()
     excerpts = []
 
-    def add_excerpt(start, length=6000):
+    def add_excerpt(start, length=8000):
         if start == -1:
             return
         snippet = text[start:start + length]
         if snippet and snippet not in excerpts:
             excerpts.append(snippet)
 
+    def pl_candidates(pattern):
+        # Heading ke har mention ko score karo. PDF text me kabhi double
+        # space aata hai ("Consolidated  Statement"), isliye \s+ use karo.
+        # Sirf pehla match kaafi nahi: auditor report aur notes me bhi
+        # heading ke mentions hote hain, asli P&L wahi hai jiske paas
+        # Revenue, Total Expenses aur Profit teeno hon.
+        scored = []
+        for match in re.finditer(pattern, lower):
+            window = lower[match.start():match.start() + 8000]
+            score = 0
+            if re.search(r"revenue\s+from\s+operations", window):
+                score += 2
+            if re.search(r"total\s+expenses", window):
+                score += 2
+            if re.search(r"profit\s*(/\(loss\))?\s*for\s+the\s+(year|period)", window):
+                score += 2
+            if re.search(r"total\s+income", window):
+                score += 1
+            scored.append((score, match.start()))
+        scored.sort(key=lambda x: -x[0])
+        return scored
+
     # 1) Audited Consolidated P&L ko sabse pehle rakho
-    for match in re.finditer(r"consolidated statement of profit and loss", lower):
-        window = lower[match.start():match.start() + 6000]
-        if "revenue from operations" in window and "profit for the year" in window:
-            add_excerpt(match.start(), 6000)
-            break
+    cons = pl_candidates(r"consolidated\s+statement\s+of\s+profit\s+and\s+loss")
+    if cons and cons[0][0] >= 4:
+        add_excerpt(cons[0][1], 8000)
 
     # 2) Agar consolidated na mile to standalone P&L lo
     if not excerpts:
-        for match in re.finditer(r"standalone statement of profit and loss", lower):
-            window = lower[match.start():match.start() + 6000]
-            if "revenue from operations" in window:
-                add_excerpt(match.start(), 6000)
-                break
+        stand = pl_candidates(r"standalone\s+statement\s+of\s+profit\s+and\s+loss")
+        if stand and stand[0][0] >= 2:
+            add_excerpt(stand[0][1], 8000)
 
     # 3) EBITDA aksar P&L me nahi, Directors Report / performance review me hota hai
     ebitda_part = get_ebitda_excerpts(text)
@@ -130,12 +156,14 @@ def detect_statement_unit(dashboard_text, data):
     if unit:
         return unit
     head = dashboard_text.lower()[:4000]
+    # Sirf "in million / in crores" jaisi unit line pakdo, taaki
+    # "10 million litres" jaisi capacity wali line galti se unit na ban jaye.
     patterns = {
-        "million": r"million",
-        "crore": r"crores?",
-        "lakh": r"lakhs?",
-        "thousand": r"thousands?",
-        "billion": r"billions?",
+        "million": r"\bin\s*(rs\.?|inr|₹|`)?\s*million\b",
+        "crore": r"\bin\s*(rs\.?|inr|₹|`)?\s*crores?\b",
+        "lakh": r"\bin\s*(rs\.?|inr|₹|`)?\s*lakhs?\b",
+        "thousand": r"\bin\s*(rs\.?|inr|₹|`)?\s*thousands?\b",
+        "billion": r"\bin\s*(rs\.?|inr|₹|`)?\s*billions?\b",
     }
     best_unit, best_pos = "", None
     for name, pattern in patterns.items():
@@ -155,18 +183,96 @@ def to_crore(value, unit):
 
 def format_money(value, unit):
     if unit in ("million", "lakh", "thousand", "billion", "crore"):
-        return f"₹{to_crore(value, unit):,.2f} cr"
+        v = to_crore(value, unit)
+        sign = "-" if v < 0 else ""
+        return f"{sign}₹{abs(v):,.2f} cr"
     return f"{value}"
+
+def parse_dashboard_json(response_text):
+    # Gemini kabhi code fence ya extra text bhej deta hai. Pehla pura
+    # JSON object dhoondho jisme dashboard ke numbers hon, greedy
+    # regex par bharosa mat karo.
+    cleaned = response_text.replace("```json", " ").replace("```", " ")
+    for start in [m.start() for m in re.finditer(r"\{", cleaned)]:
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(cleaned)):
+            ch = cleaned[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            data = json.loads(cleaned[start:i + 1])
+                        except Exception:
+                            break
+                        if isinstance(data, dict) and "Total Revenue" in data:
+                            return data
+                        break
+    return None
+
+def validate_dashboard_data(data):
+    # Gemini kabhi ek digit galat padh deta hai (8051.91 ki jagah 7851.91).
+    # P&L ke apne numbers se cross-check karo: Revenue = Total Income -
+    # Other Income, aur calculated EBITDA components se code me banao,
+    # taaki arithmetic Gemini ke bharose na rahe.
+    notes = []
+
+    def num(key):
+        try:
+            return float(str(data.get(key, 0)).replace(",", ""))
+        except (TypeError, ValueError):
+            return 0.0
+
+    total_income = num("Total Income")
+    other_income = num("Other Income")
+    revenue = num("Total Revenue")
+    if total_income > 0 and revenue > 0:
+        implied = total_income - other_income
+        if implied > 0 and abs(implied - revenue) > max(1.0, total_income * 0.001):
+            data["Total Revenue"] = round(implied, 2)
+            notes.append("Revenue Total Income minus Other Income se verify karke correct kiya")
+
+    if str(data.get("EBITDA_basis", "")).lower() == "calculated":
+        pbt_before_exceptional = num("Profit Before Exceptional Items and Tax")
+        finance_costs = num("Finance Costs")
+        depreciation = num("Depreciation and Amortisation")
+        if pbt_before_exceptional != 0 and (finance_costs != 0 or depreciation != 0):
+            data["EBITDA"] = round(pbt_before_exceptional + finance_costs + depreciation - other_income, 2)
+            notes.append("EBITDA P&L components se code me calculate kiya")
+
+    return data, notes
 
 def find_pl_page(pdf_reader):
     # Audited P&L kis PDF page par hai? Docling ko sirf wahi pages denge,
     # puri 500-page report convert karna bahut slow hoga.
+    # Heading is page par ho, Revenue isi ya agle page par ho sakta hai
+    # (kuch reports me P&L do pages me banta hota hai). Double space
+    # wale heading ke liye \s+ use karo.
+    pages_text = [(page.extract_text() or "").lower() for page in pdf_reader.pages]
     standalone_page = None
-    for i, page in enumerate(pdf_reader.pages):
-        t = (page.extract_text() or "").lower()
-        if "consolidated statement of profit and loss" in t and "revenue from operations" in t and "profit for the year" in t:
+    for i, t in enumerate(pages_text):
+        nxt = pages_text[i + 1] if i + 1 < len(pages_text) else ""
+        both = t + "\n" + nxt
+        has_revenue = re.search(r"revenue\s+from\s+operations", both)
+        has_totals = re.search(r"total\s+(income|expenses)", both)
+        if not (has_revenue and has_totals):
+            continue
+        if re.search(r"consolidated\s+statement\s+of\s+profit\s+and\s+loss", t):
             return i + 1
-        if standalone_page is None and "standalone statement of profit and loss" in t and "revenue from operations" in t:
+        if standalone_page is None and re.search(r"standalone\s+statement\s+of\s+profit\s+and\s+loss", t):
             standalone_page = i + 1
     return standalone_page
 
@@ -222,10 +328,17 @@ def get_dashboard_text(text, pdf_bytes, pl_page):
 uploaded_file = st.file_uploader("Upload Annual Report (PDF)", type=['pdf'])
 
 if uploaded_file is not None:
-    # Nayi file aayi hai toh sirf ek baar process karo
-    if st.session_state.current_file != uploaded_file.name:
-        st.session_state.current_file = uploaded_file.name
+    # Nayi file aayi hai toh sirf ek baar process karo.
+    # Naam ke saath size bhi rakho, taaki same naam wali dusri PDF bhi chal jaye.
+    file_key = f"{uploaded_file.name}:{uploaded_file.size}"
+    if st.session_state.current_file != file_key:
+        st.session_state.current_file = file_key
         st.session_state.chat_history = [] # Nayi report daalne par purani chat clear ho jayegi
+        # Purani report ka dashboard nayi report par na dikhe, isliye sab reset karo
+        st.session_state.dashboard_data = None
+        st.session_state.dashboard_source = ""
+        st.session_state.dashboard_unit = ""
+        st.session_state.pdf_text = ""
         
         with st.spinner("AI puri report padh raha hai... Docling se P&L table nikalne me 1-2 minute lag sakte hain ⏳"):
             try:
@@ -254,21 +367,29 @@ if uploaded_file is not None:
                 If no consolidated-basis EBITDA is stated, or the only stated EBITDA is standalone/company-only (the revenue near it differs from the consolidated Revenue from operations), set EBITDA_basis to "calculated" and calculate consolidated EBITDA from the P&L table: Profit before exceptional items and tax + Finance costs + Depreciation and amortisation expense - Other income. If the statement has no "before exceptional items" line, use Profit before tax and add back exceptional losses or subtract exceptional gains shown in the statement.
                 Do not return 0 for EBITDA if the P&L table contains the components needed for this calculation.
                 Net Profit/Loss means Profit for the year.
+                Also return these Profit and Loss components in the same unit, using 0 only if truly absent: Total Income, Other Income, Profit Before Exceptional Items and Tax, Finance Costs, Depreciation and Amortisation. If the statement has no "before exceptional items" line, compute Profit Before Exceptional Items and Tax as Profit Before Tax minus Exceptional Items, treating an exceptional gain as positive and an exceptional loss as negative.
                 Unit means the money unit stated in the Profit and Loss statement header, for example million, crore or lakh.
-                Return the four money numbers only, without commas or currency symbols, in that same statement unit. The app converts them to crore for display.
+                Return the money numbers only, without commas or currency symbols, in that same statement unit. The app converts them to crore for display.
                 If a figure is not in the text, use 0. Do not invent numbers.
-                Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0}}
+                Format: {{"EBITDA_basis": "stated-consolidated or calculated", "Unit": "million or crore or lakh", "Total Revenue": 0, "Total Expenses": 0, "EBITDA": 0, "Net Profit/Loss": 0, "Total Income": 0, "Other Income": 0, "Profit Before Exceptional Items and Tax": 0, "Finance Costs": 0, "Depreciation and Amortisation": 0}}
                 Text: {dashboard_text}
                 """
                 response = model.generate_content(prompt)
-                match = re.search(r'\{.*\}', response.text, re.DOTALL)
-                if match:
-                    st.session_state.dashboard_data = json.loads(match.group(0))
+                dashboard_data = parse_dashboard_json(response.text)
+                if dashboard_data is None:
+                    # Fail hone par current_file reset karo taaki dobara try ho sake
+                    st.session_state.current_file = ""
+                    st.error("Dashboard numbers nahi mile. PDF dobara upload karke try karo.")
+                else:
+                    dashboard_data, validation_notes = validate_dashboard_data(dashboard_data)
+                    st.session_state.dashboard_data = dashboard_data
                     basis = str(st.session_state.dashboard_data.get("EBITDA_basis", "")).lower()
-                    if basis == "calculated":
+                    if basis == "calculated" and not any("EBITDA" in note for note in validation_notes):
                         st.session_state.dashboard_source += " | EBITDA P&L se calculate kiya gaya"
                     elif basis == "stated-consolidated":
                         st.session_state.dashboard_source += " | EBITDA report me stated (consolidated)"
+                    for note in validation_notes:
+                        st.session_state.dashboard_source += " | " + note
                     st.session_state.dashboard_unit = detect_statement_unit(dashboard_text, st.session_state.dashboard_data)
                     unit_notes = {
                         "million": " | PDF unit ₹ million tha, ₹ crore me convert karke dikhaya hai (÷10)",
@@ -279,6 +400,7 @@ if uploaded_file is not None:
                     }
                     st.session_state.dashboard_source += unit_notes.get(st.session_state.dashboard_unit, " | PDF unit clear nahi, numbers statement unit me hain")
             except Exception as e:
+                st.session_state.current_file = ""
                 st.error(f"Error reading file: {e}")
 
     # --- PART 1: Top Dashboard ---
