@@ -1,6 +1,4 @@
 streamlit
-pandas
-plotly
 google-generativeai
 PyPDF2
 docling
